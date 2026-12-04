@@ -48,11 +48,13 @@ var MIX_SEQUENCE = [
 var MIX_SEQUENCE_COUNT = 29
 var MIX_STEP_MS = 275
 var MIX_START_DELAY_MS = 300
+var MIX_TIMEOUT_MS = 2 * (MIX_START_DELAY_MS + (MIX_SEQUENCE_COUNT - 1) * MIX_STEP_MS)
+var HOLE_PINS = [HOLE1, HOLE2, HOLE3, HOLE4, HOLE5, HOLE6, HOLE7, HOLE8, HOLE9]
 
 class KnifeGame
     var strip, color_state
     var enable, mixing
-    var stable_cnt, last_input, triggered, sound_sent
+    var stable_cnt, sound_sent
     var solved, last_status, run_id
     var brightness
 
@@ -72,9 +74,7 @@ class KnifeGame
         self.enable = false
         self.mixing = false
 
-        self.stable_cnt = 0
-        self.last_input = 0
-        self.triggered = 0
+        self.reset_input()
 
         self.sound_sent = false
         self.solved = false
@@ -120,17 +120,39 @@ class KnifeGame
         end
     end
 
-    def set_start_pattern()
-        self.clear_state(WHITE)
+    def build_start_pattern()
+        var pattern = [
+            WHITE,WHITE,WHITE,WHITE,WHITE,WHITE,
+            WHITE,WHITE,WHITE,WHITE,WHITE,WHITE,
+            WHITE,WHITE,WHITE,WHITE,WHITE,WHITE,
+            WHITE,WHITE,WHITE,WHITE,WHITE,WHITE
+        ]
 
         for i: 0..2
-            self.color_state[RED_START[i]] = RED
-            self.color_state[GREEN_START[i]] = GREEN
-            self.color_state[BLUE_START[i]] = BLUE
-            self.color_state[YELLOW_START[i]] = YELLOW
+            pattern[RED_START[i]] = RED
+            pattern[GREEN_START[i]] = GREEN
+            pattern[BLUE_START[i]] = BLUE
+            pattern[YELLOW_START[i]] = YELLOW
         end
 
+        return pattern
+    end
+
+    def set_start_pattern()
+        self.color_state = self.build_start_pattern()
         self.render_state()
+    end
+
+    def start_pattern_matches()
+        var expected = self.build_start_pattern()
+
+        for i: 0..23
+            if self.color_state[i] != expected[i]
+                return false
+            end
+        end
+
+        return true
     end
 
     def set_solved_pattern()
@@ -147,9 +169,7 @@ class KnifeGame
     end
 
     def reset_input()
-        self.stable_cnt = 0
-        self.last_input = 0
-        self.triggered = 0
+        self.stable_cnt = [0,0,0,0,0,0,0,0,0]
     end
 
     def publish_first()
@@ -168,6 +188,7 @@ class KnifeGame
         )
 
         self.sound_sent = true
+        self.publish_status()
     end
 
     def build_status()
@@ -203,19 +224,28 @@ class KnifeGame
     end
 
     def publish_status()
+        if !mqtt.connected()
+            return
+        end
+
         var msg = self.build_status()
 
         if msg == self.last_status
             return
         end
 
-        self.last_status = msg
-
         mqtt.publish(
             "CKNIFEGAME/STATUS",
             msg,
             true
         )
+
+        self.last_status = msg
+    end
+
+    def republish_status()
+        self.last_status = ""
+        self.publish_status()
     end
 
     def set_brightness(level)
@@ -247,7 +277,6 @@ class KnifeGame
         self.reset_input()
         self.set_start_pattern()
 
-        self.last_status = ""
         self.publish_status()
 
         tasmota.resp_cmnd(
@@ -266,7 +295,6 @@ class KnifeGame
         self.reset_input()
         self.set_solved_pattern()
 
-        self.last_status = ""
         self.publish_status()
 
         tasmota.resp_cmnd(
@@ -462,7 +490,6 @@ class KnifeGame
         self.reset_input()
         self.set_start_pattern()
 
-        self.last_status = ""
         self.publish_status()
 
         tasmota.resp_cmnd(
@@ -488,7 +515,6 @@ class KnifeGame
         self.clear_state(OFF)
         self.render_state()
 
-        self.last_status = ""
         self.publish_status()
 
         tasmota.resp_cmnd(
@@ -500,9 +526,19 @@ class KnifeGame
         self.disable_game()
     end
 
-    def finish_mix(id)
-        if id != self.run_id
+    def finish_mix(id, timed_out)
+        if id != self.run_id || !self.mixing
             return
+        end
+
+        if timed_out
+            print("Mix timeout; restoring start pattern")
+            self.set_start_pattern()
+        elif !self.start_pattern_matches()
+            print("Mix pattern mismatch; restoring start pattern")
+            self.set_start_pattern()
+        else
+            print("Mix start pattern verified")
         end
 
         self.mixing = false
@@ -512,7 +548,6 @@ class KnifeGame
 
         self.reset_input()
 
-        self.last_status = ""
         self.publish_status()
 
         print("Mix animation done")
@@ -549,7 +584,7 @@ class KnifeGame
             return
         end
 
-        self.finish_mix(id)
+        self.finish_mix(id, false)
     end
 
     def mix_to_start()
@@ -562,12 +597,16 @@ class KnifeGame
 
         self.reset_input()
 
+        var id = self.run_id
+
+        tasmota.set_timer(
+            MIX_TIMEOUT_MS,
+            / -> self.finish_mix(id, true)
+        )
+
         self.set_solved_pattern()
 
-        self.last_status = ""
         self.publish_status()
-
-        var id = self.run_id
 
         tasmota.set_timer(
             MIX_START_DELAY_MS,
@@ -582,78 +621,33 @@ class KnifeGame
         )
     end
 
-    def every_50ms()
-        self.publish_status()
+    def schedule_sensor_rotation(idx)
+        self.publish_first()
 
-        if !self.enable ||
-           self.mixing
+        var id = self.run_id
+        tasmota.set_timer(
+            50,
+            / -> self.delayed_rotate(idx, id)
+        )
+    end
+
+    def every_50ms()
+        if !self.enable || self.mixing
             return
         end
 
-        var current = 0
+        for i: 0..8
+            if !gpio.digital_read(HOLE_PINS[i])
+                self.stable_cnt[i] = self.stable_cnt[i] + 1
 
-        if !gpio.digital_read(HOLE1)
-            current = 1
-        elif !gpio.digital_read(HOLE2)
-            current = 2
-        elif !gpio.digital_read(HOLE3)
-            current = 3
-        elif !gpio.digital_read(HOLE4)
-            current = 4
-        elif !gpio.digital_read(HOLE5)
-            current = 5
-        elif !gpio.digital_read(HOLE6)
-            current = 6
-        elif !gpio.digital_read(HOLE7)
-            current = 7
-        elif !gpio.digital_read(HOLE8)
-            current = 8
-        elif !gpio.digital_read(HOLE9)
-            current = 9
-        end
-
-        if current != 0 &&
-           current == self.last_input
-
-            self.stable_cnt += 1
-        else
-            self.stable_cnt = 1
-            self.last_input = current
-        end
-
-        if self.stable_cnt == 10 &&
-           current != 0
-
-            if !self.triggered ||
-               self.triggered != current
-
-                self.triggered = current
-
-                self.publish_first()
-
-                var rotate_current =
-                    current
-
-                var id = self.run_id
-
-                tasmota.set_timer(
-                    50,
-                    / -> self.delayed_rotate(
-                        rotate_current,
-                        id
-                    )
-                )
+                if self.stable_cnt[i] == 10
+                    self.schedule_sensor_rotation(i + 1)
+                elif self.stable_cnt[i] == 30
+                    self.stable_cnt[i] = 1
+                end
+            else
+                self.stable_cnt[i] = 0
             end
-
-        elif self.stable_cnt == 30 &&
-             current != 0
-
-            self.stable_cnt = 1
-            self.triggered = 0
-        end
-
-        if current == 0
-            self.triggered = 0
         end
     end
 end
@@ -727,6 +721,14 @@ tasmota.add_cmd(
     "forcecomplete",
     / -> knife_game_driver.force_complete()
 )
+
+tasmota.add_rule(
+    "Mqtt#Connected",
+    / -> knife_game_driver.republish_status(),
+    "knifegame_status_reconnect"
+)
+
+knife_game_driver.publish_status()
 
 print("KnifeGame driver loaded")
 print("--------------------------------------------------------------")
